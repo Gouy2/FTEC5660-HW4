@@ -97,6 +97,9 @@ def _parse_table_rows(table_tag: Tag) -> tuple[str, list[str], list[tuple[bool, 
     tbody = table_tag.find("tbody")
     if tbody:
         body_trs = tbody.find_all("tr")
+        tfoot = table_tag.find("tfoot")
+        if tfoot:
+            body_trs.extend(tfoot.find_all("tr"))
     else:
         header_set = set(header_trs)
         body_trs = [tr for tr in table_tag.find_all("tr") if tr not in header_set]
@@ -962,7 +965,7 @@ def _score_candidates(
                     score += 2.5
                 if "segment" in q_lower and tclass == "segments":
                     score += 4.0
-                if any(r in q_lower for r in ("asia pacific", "americas", "europe", "region")) and tclass == "regions":
+                if any(r in q_lower for r in ("asia pacific", "america", "europe", "middle east", "africa", "emea", "apac", "region")) and tclass == "regions":
                     score += 4.0
             elif is_exec_q:
                 if "executive officers" in nsec or tclass == "executives":
