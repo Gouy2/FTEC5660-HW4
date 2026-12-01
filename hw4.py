@@ -548,6 +548,23 @@ def chunk_document(file_name: str, html: str) -> list[Document]:
 _PARSE_LOCK = threading.Lock()
 _PARSE_CACHE: dict[str, dict[str, Any]] = {}
 _PARSE_LLM: ChatDeepSeek | None = None
+_VERIFY_LLM: ChatDeepSeek | None = None
+
+_VERIFY_PROMPT = """Decide whether the retrieved passages contain the specific information needed to answer the question.
+
+Context:
+{context}
+
+Question: {question}
+
+Rules:
+- Reply YES if the context explicitly provides the specific metric, fact, entity, or numbers needed to answer the question for the requested company (or both companies, for a comparison) and fiscal year.
+- Note: An annual report for year Y also reports exact comparative figures for year Y-1; an earnings call or research report for year Y may report guidance or forecasts for year Y+1 or Y+2.
+- Reply NO if the specific metric, breakdown, rate, or fact requested by the question is NOT disclosed in the context (even if other financial figures or related topics appear), or if the context is about a different company or a year not present in the passages.
+- Do not infer or fabricate undisclosed figures.
+- Reply with ONLY one word: YES or NO.
+
+Answer:"""
 
 _PARSE_PROMPT = """Extract structured query metadata from a financial question about companies.
 
@@ -977,6 +994,28 @@ def _score_candidates(
     return scored
 
 
+def _verify_evidence_sufficient(question: str, chunks: list[Document]) -> bool:
+    """Task 3 (Layer 3): verify via LLM whether retrieved chunks actually contain the requested disclosure."""
+    global _VERIFY_LLM
+    if not chunks:
+        return False
+    with _PARSE_LOCK:
+        if _VERIFY_LLM is None:
+            _VERIFY_LLM = make_llm(temperature=0.0, thinking=False, max_tokens=16)
+        llm = _VERIFY_LLM
+
+    try:
+        prompt = _VERIFY_PROMPT.format(context=format_context(chunks), question=question)
+        resp = str(llm.invoke(prompt).content).strip()
+        first_word = re.findall(r"[A-Za-z]+", resp)
+        if first_word and first_word[0].upper() == "NO":
+            return False
+        return True
+    except Exception:
+        # Fail open to avoid false rejections on answerable questions.
+        return True
+
+
 def _retrieve_impl(
     index: Any,
     question: str,
@@ -984,7 +1023,8 @@ def _retrieve_impl(
     use_metadata_filter: bool = True,
     split_comparisons: bool = True,
     enhanced_lexical: bool = True,
-    enable_abstention: bool = False,
+    enable_rule_abstention: bool = False,
+    enable_llm_abstention: bool = False,
 ) -> list[Document]:
     """Configurable retrieval pipeline supporting single-component ablation."""
     if not index or not index.get("chunks"):
@@ -1011,9 +1051,9 @@ def _retrieve_impl(
         pool, reason = _select_company_pool(index, ckey, doc_type, fiscal_year)
         company_pools.append((ckey, pool, reason))
 
-    # Abstention gate (Task 3 — disabled in V3-V5, enabled in Phase 3B / V6)
-    if enable_abstention:
-        if any(reason is not None for _, _, reason in company_pools):
+    # Abstention Layers 1 & 2 (deterministic): unknown company or uncovered fiscal year
+    if enable_rule_abstention:
+        if company_pools and any(reason is not None for _, _, reason in company_pools):
             return []
 
     # Per-company split retrieval for multi-company comparison questions
@@ -1040,26 +1080,33 @@ def _retrieve_impl(
                             break
             if len(selected_idxs) >= MAX_RETRIEVED:
                 break
-        return [chunks[i] for i in selected_idxs[:MAX_RETRIEVED]]
+        result = [chunks[i] for i in selected_idxs[:MAX_RETRIEVED]]
+    else:
+        # Single-company or combined-pool retrieval
+        combined_pool: list[int] = []
+        for _, pool in valid_pools:
+            combined_pool.extend(pool)
 
-    # Single-company or combined-pool retrieval
-    combined_pool: list[int] = []
-    for _, pool in valid_pools:
-        combined_pool.extend(pool)
-
-    within_single = len(valid_pools) == 1
-    if not combined_pool:
-        # Fallback when abstention is disabled: try any chunks of matched companies, else full corpus.
-        for ckey, _, _ in company_pools:
-            combined_pool.extend(index["by_company"].get(ckey, []))
+        within_single = len(valid_pools) == 1
         if not combined_pool:
-            combined_pool = all_idxs
-            within_single = False
+            # Fallback when rule abstention is disabled: try any chunks of matched companies, else full corpus.
+            for ckey, _, _ in company_pools:
+                combined_pool.extend(index["by_company"].get(ckey, []))
+            if not combined_pool:
+                combined_pool = all_idxs
+                within_single = False
 
-    scored = _score_candidates(
-        index, combined_pool, question, parsed, enhanced_lexical=enhanced_lexical, within_single_company=within_single
-    )
-    return [chunks[i] for _, i in scored[:MAX_RETRIEVED]]
+        scored = _score_candidates(
+            index, combined_pool, question, parsed, enhanced_lexical=enhanced_lexical, within_single_company=within_single
+        )
+        result = [chunks[i] for _, i in scored[:MAX_RETRIEVED]]
+
+    # Abstention Layer 3 (semantic): verify retrieved chunks actually disclose the requested metric/fact
+    if enable_llm_abstention and result:
+        if not _verify_evidence_sufficient(question, result):
+            return []
+
+    return result
 
 
 def retrieve(index: Any, question: str) -> list[Document]:
@@ -1073,7 +1120,8 @@ def retrieve(index: Any, question: str) -> list[Document]:
         use_metadata_filter=True,
         split_comparisons=True,
         enhanced_lexical=True,
-        enable_abstention=False,
+        enable_rule_abstention=True,
+        enable_llm_abstention=True,
     )
 
 

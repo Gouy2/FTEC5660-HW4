@@ -121,7 +121,8 @@ VARIANTS: list[Variant] = [
         parse_fn=hw4.parse_query,
         build_index_fn=hw4.build_index,
         retrieve_fn=lambda idx, q: hw4._retrieve_impl(
-            idx, q, use_metadata_filter=True, split_comparisons=False, enhanced_lexical=False, enable_abstention=False
+            idx, q, use_metadata_filter=True, split_comparisons=False, enhanced_lexical=False,
+            enable_rule_abstention=False, enable_llm_abstention=False,
         ),
     ),
     Variant(
@@ -132,7 +133,8 @@ VARIANTS: list[Variant] = [
         parse_fn=hw4.parse_query,
         build_index_fn=hw4.build_index,
         retrieve_fn=lambda idx, q: hw4._retrieve_impl(
-            idx, q, use_metadata_filter=True, split_comparisons=True, enhanced_lexical=False, enable_abstention=False
+            idx, q, use_metadata_filter=True, split_comparisons=True, enhanced_lexical=False,
+            enable_rule_abstention=False, enable_llm_abstention=False,
         ),
     ),
     Variant(
@@ -143,8 +145,30 @@ VARIANTS: list[Variant] = [
         parse_fn=hw4.parse_query,
         build_index_fn=hw4.build_index,
         retrieve_fn=lambda idx, q: hw4._retrieve_impl(
-            idx, q, use_metadata_filter=True, split_comparisons=True, enhanced_lexical=True, enable_abstention=False
+            idx, q, use_metadata_filter=True, split_comparisons=True, enhanced_lexical=True,
+            enable_rule_abstention=False, enable_llm_abstention=False,
         ),
+    ),
+    Variant(
+        name="V6",
+        description="+ rule-based abstention (unknown company & uncovered fiscal year)",
+        use_table_to_text=True,
+        chunk_fn=hw4.chunk_document,
+        parse_fn=hw4.parse_query,
+        build_index_fn=hw4.build_index,
+        retrieve_fn=lambda idx, q: hw4._retrieve_impl(
+            idx, q, use_metadata_filter=True, split_comparisons=True, enhanced_lexical=True,
+            enable_rule_abstention=True, enable_llm_abstention=False,
+        ),
+    ),
+    Variant(
+        name="V7",
+        description="+ LLM evidence-sufficiency verification (final hw4.py)",
+        use_table_to_text=True,
+        chunk_fn=hw4.chunk_document,
+        parse_fn=hw4.parse_query,
+        build_index_fn=hw4.build_index,
+        retrieve_fn=hw4.retrieve,
     ),
 ]
 
@@ -196,7 +220,10 @@ def evaluate_variant(variant: Variant, data_folder: Path, *, skip_generate: bool
 
     # Index & retrieve
     index = variant.build_index_fn(all_chunks)
-    retrieved = {qid: variant.retrieve_fn(index, q)[: hw4.MAX_RETRIEVED] for qid, q in questions.items()}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        retrieved = dict(
+            zip(questions, pool.map(lambda qid: variant.retrieve_fn(index, questions[qid])[: hw4.MAX_RETRIEVED], questions))
+        )
 
     # Generate
     if skip_generate:
