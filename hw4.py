@@ -431,12 +431,8 @@ def _element_to_text(tag: Tag) -> str:
     return "\n".join(ln for ln in lines if ln)
 
 
-def chunk_document(file_name: str, html: str) -> list[Document]:
-    """Task 1.2: split one document into chunks of at most MAX_CHUNK_CHARS characters.
-
-    Every chunk needs the metadata "source" (= file_name), "company", "fiscal_year" (an int) and
-    "doc_type" (one of DOC_TYPES). Do not call the LLM here.
-    """
+def _chunk_document_impl(file_name: str, html: str, *, include_header: bool = True) -> list[Document]:
+    """Internal chunker supporting an optional contextual header toggle for ablation studies."""
     soup = BeautifulSoup(html, "lxml")
     base_meta = _extract_document_metadata(file_name, soup)
 
@@ -451,7 +447,8 @@ def chunk_document(file_name: str, html: str) -> list[Document]:
     def make_header(h2: str, h3: str) -> tuple[str, str]:
         sec_parts = [p for p in (h2, h3) if p]
         section = " > ".join(sec_parts) if sec_parts else "Header"
-        return f"{doc_prefix} | {section}", section
+        header = f"{doc_prefix} | {section}" if include_header else ""
+        return header, section
 
     chunks: list[Document] = []
     cur_h2 = ""
@@ -535,6 +532,15 @@ def chunk_document(file_name: str, html: str) -> list[Document]:
 
     flush_pending()
     return chunks
+
+
+def chunk_document(file_name: str, html: str) -> list[Document]:
+    """Task 1.2: split one document into chunks of at most MAX_CHUNK_CHARS characters.
+
+    Every chunk needs the metadata "source" (= file_name), "company", "fiscal_year" (an int) and
+    "doc_type" (one of DOC_TYPES). Do not call the LLM here.
+    """
+    return _chunk_document_impl(file_name, html, include_header=True)
 
 
 def parse_query(question: str) -> dict:
