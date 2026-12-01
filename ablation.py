@@ -113,6 +113,39 @@ VARIANTS: list[Variant] = [
         build_index_fn=_bm25_naive_build_index,
         retrieve_fn=_bm25_naive_retrieve,
     ),
+    Variant(
+        name="V3",
+        description="+ parse_query & metadata filtering (company, doc_type, year mapping)",
+        use_table_to_text=True,
+        chunk_fn=hw4.chunk_document,
+        parse_fn=hw4.parse_query,
+        build_index_fn=hw4.build_index,
+        retrieve_fn=lambda idx, q: hw4._retrieve_impl(
+            idx, q, use_metadata_filter=True, split_comparisons=False, enhanced_lexical=False, enable_abstention=False
+        ),
+    ),
+    Variant(
+        name="V4",
+        description="+ per-company split retrieval for comparison questions",
+        use_table_to_text=True,
+        chunk_fn=hw4.chunk_document,
+        parse_fn=hw4.parse_query,
+        build_index_fn=hw4.build_index,
+        retrieve_fn=lambda idx, q: hw4._retrieve_impl(
+            idx, q, use_metadata_filter=True, split_comparisons=True, enhanced_lexical=False, enable_abstention=False
+        ),
+    ),
+    Variant(
+        name="V5",
+        description="+ enhanced lexical scoring (tokenizer, synonyms, phrase & section/table boost)",
+        use_table_to_text=True,
+        chunk_fn=hw4.chunk_document,
+        parse_fn=hw4.parse_query,
+        build_index_fn=hw4.build_index,
+        retrieve_fn=lambda idx, q: hw4._retrieve_impl(
+            idx, q, use_metadata_filter=True, split_comparisons=True, enhanced_lexical=True, enable_abstention=False
+        ),
+    ),
 ]
 
 
@@ -152,8 +185,13 @@ def evaluate_variant(variant: Variant, data_folder: Path, *, skip_generate: bool
         if isinstance(c, Document) and len(c.page_content) <= hw4.MAX_CHUNK_CHARS
     ]
 
-    # Task 2.2
-    parsed = {qid: variant.parse_fn(q) for qid, q in questions.items()}
+    # Task 2.2 (parallelized across questions for faster ablation runs)
+    if variant.parse_fn is _no_parse_query:
+        parsed = {qid: {} for qid in questions}
+    else:
+        hw4._PARSE_CACHE.clear()
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            parsed = dict(zip(questions, pool.map(lambda qid: variant.parse_fn(questions[qid]), questions)))
     parse_mean = sum(hw4.parse_score(parsed[qid], ground_truth[qid]) for qid in questions) / len(questions)
 
     # Index & retrieve

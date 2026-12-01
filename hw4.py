@@ -34,6 +34,7 @@ load_dotenv()
 # =============================================================================
 
 from bs4 import BeautifulSoup, NavigableString, Tag
+from rank_bm25 import BM25Okapi
 
 _LEGAL_SUFFIX_TAIL_RE = re.compile(
     r"(?:,?\s+(?:inc|corp|corporation|ltd|limited|plc|llc|co)\.?)+$",
@@ -442,7 +443,8 @@ def _chunk_document_impl(file_name: str, html: str, *, include_header: bool = Tr
 
     body = soup.body or soup
     doc_label = _DOC_TYPE_LABELS.get(base_meta["doc_type"], base_meta["doc_type"])
-    doc_prefix = f"{base_meta['company']} | {doc_label} {base_meta['fiscal_year']}"
+    broker_suffix = f" ({base_meta['broker']})" if base_meta.get("broker") else ""
+    doc_prefix = f"{base_meta['company']} | {doc_label} {base_meta['fiscal_year']}{broker_suffix}"
 
     def make_header(h2: str, h3: str) -> tuple[str, str]:
         sec_parts = [p for p in (h2, h3) if p]
@@ -543,13 +545,216 @@ def chunk_document(file_name: str, html: str) -> list[Document]:
     return _chunk_document_impl(file_name, html, include_header=True)
 
 
+_PARSE_LOCK = threading.Lock()
+_PARSE_CACHE: dict[str, dict[str, Any]] = {}
+_PARSE_LLM: ChatDeepSeek | None = None
+
+_PARSE_PROMPT = """Extract structured query metadata from a financial question about companies.
+
+Return ONLY valid JSON with these exact keys:
+- "companies": list of strings — every subject company the question asks about, exactly as named in the question (without possessive "'s"). Include companies even if they sound unfamiliar. Do NOT include brokers/research firms (e.g., equity research firms, banks, securities firms that issue ratings/target prices/forecasts) or audit firms.
+- "fiscal_year": integer (e.g. 2024, 2025, 2026) or null — the fiscal year the question asks about ("FY2024" and "31 December 2024" both give 2024; if a question asks about guidance/forecast for FY2026 on a FY2025 call or review, give 2026; if no year is named, give null).
+- "doc_type": one of "earnings_call", "research_report", "annual_report":
+  * "earnings_call" if the question asks about an earnings call or conference call.
+  * "research_report" if the question asks about a broker's rating, target price, forecast/estimate, or results review.
+  * "annual_report" otherwise.
+
+Question: {question}
+JSON:"""
+
+_STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "did", "do", "does", "for",
+    "from", "had", "has", "have", "how", "in", "is", "it", "its", "many", "more",
+    "much", "of", "on", "or", "s", "set", "that", "the", "their", "to", "was",
+    "were", "what", "which", "who", "with", "company", "companies", "usd",
+    "million", "millions", "percent", "percentage", "higher", "lower", "larger",
+    "value", "end", "fy", "year", "years", "december", "31", "give", "report",
+    "reported", "hold", "held", "generate", "generated", "earn", "earned", "spend",
+    "spent", "announce", "announced", "shares", "share", "single", "large",
+}
+
+_STEM_MAP = {
+    "inventories": "inventory",
+    "headquartered": "headquarter",
+    "headquarters": "headquarter",
+    "borrowings": "borrowing",
+    "employees": "employee",
+    "employed": "employee",
+    "receivables": "receivable",
+    "audited": "audit",
+    "auditor": "audit",
+    "auditors": "audit",
+    "revenues": "revenue",
+    "assets": "asset",
+    "liabilities": "liability",
+    "expenses": "expense",
+    "activities": "activity",
+    "segments": "segment",
+    "regions": "region",
+    "repurchases": "repurchase",
+    "forecasts": "forecast",
+    "forecasted": "forecast",
+    "estimates": "estimate",
+    "estimated": "estimate",
+    "guided": "guidance",
+    "guide": "guidance",
+    "equivalents": "equivalent",
+    "officers": "officer",
+    "directors": "director",
+    "ratings": "rating",
+    "prices": "price",
+    "customers": "customer",
+    "purchases": "purchase",
+    "statements": "statement",
+    "profits": "profit",
+    "incomes": "income",
+}
+
+_SYNONYM_EXPANSIONS: dict[str, list[str]] = {
+    "headquarter": ["headquarter", "city"],
+    "employee": ["employee", "people", "function"],
+    "headcount": ["employee", "people", "function"],
+    "audit": ["audit", "independent", "unqualified"],
+    "cfo": ["chief", "financial", "officer", "executive"],
+    "ceo": ["chief", "executive", "officer"],
+    "inventory": ["inventory", "balance", "sheet", "current", "asset"],
+    "receivable": ["receivable", "account", "trade", "net"],
+    "borrowing": ["borrowing", "long", "term", "debt", "liability"],
+    "debt": ["borrowing", "long", "term", "debt"],
+    "cash": ["cash", "equivalent"],
+    "guidance": ["guidance", "outlook", "expect", "growth"],
+    "repurchase": ["repurchase", "buyback", "programme", "program"],
+    "buyback": ["repurchase", "buyback", "programme", "program"],
+    "forecast": ["forecast", "estimate", "summary"],
+    "rating": ["rating", "buy", "hold", "reduce"],
+    "target": ["target", "price", "valuation"],
+}
+
+
+def _strip_possessive(name: str) -> str:
+    name = _clean_ws(name)
+    name = re.sub(r"(?:'s|’s|s'|s’)$", lambda m: "s" if m.group(0).startswith("s") else "", name).strip()
+    return name
+
+
+def _clean_parsed_query(raw: dict[str, Any], question: str) -> dict[str, Any]:
+    """Apply deterministic validation guardrails to a parsed query dictionary."""
+    q_lower = question.lower()
+
+    # 1. Companies list
+    raw_cos = raw.get("companies")
+    if isinstance(raw_cos, str):
+        raw_cos = [raw_cos]
+    companies: list[str] = []
+    seen_keys: set[str] = set()
+    if isinstance(raw_cos, (list, tuple)):
+        for item in raw_cos:
+            if not isinstance(item, str):
+                continue
+            cleaned = _strip_possessive(item)
+            ck = company_key(cleaned)
+            if cleaned and ck and ck not in seen_keys:
+                seen_keys.add(ck)
+                companies.append(cleaned)
+
+    # 2. Fiscal year cross-checked against literal 4-digit years in the question (supports FY2025 / FY2026E / 2024)
+    years_in_q = [int(y) for y in re.findall(r"(?:\bFY\s*|\b)(20\d{2})(?:[AE])?\b", question, flags=re.IGNORECASE)]
+    unique_years = list(dict.fromkeys(years_in_q))
+    llm_year = as_year(raw.get("fiscal_year"))
+    if not unique_years:
+        fiscal_year = None
+    elif len(unique_years) == 1:
+        fiscal_year = unique_years[0]
+    else:
+        # Multiple years mentioned (e.g., Q4 FY2025 call ... guide for FY2026): prefer LLM choice if valid.
+        fiscal_year = llm_year if llm_year in unique_years else unique_years[-1]
+
+    # 3. Document type cross-checked with strong lexical cues
+    doc_type = raw.get("doc_type")
+    if "earnings call" in q_lower or "conference call" in q_lower:
+        doc_type = "earnings_call"
+    elif any(cue in q_lower for cue in ("results review", "target price", "investment rating", "equity research", "forecast")):
+        doc_type = "research_report"
+    elif doc_type not in DOC_TYPES:
+        doc_type = "annual_report"
+
+    return {
+        "companies": companies,
+        "fiscal_year": fiscal_year,
+        "doc_type": doc_type,
+    }
+
+
+def _fallback_parse_query(question: str) -> dict[str, Any]:
+    """Regex fallback if the LLM parser ever errors out."""
+    # Extract capitalized multi-word phrases as rough company candidates
+    cands = re.findall(r"\b(?:[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+)\b", question)
+    skip = {"Chief Financial Officer", "Chief Executive Officer", "Asia Pacific", "Middle East"}
+    companies = [c for c in cands if c not in skip]
+    return _clean_parsed_query({"companies": companies, "fiscal_year": None, "doc_type": "annual_report"}, question)
+
+
 def parse_query(question: str) -> dict:
     """Task 2.2: {"companies": [names], "fiscal_year": int or None, "doc_type": one of DOC_TYPES}.
 
     The rules for each field are under Task 2.2 in the handout. You may use make_llm() here.
     """
-    ### YOUR CODE HERE
-    return {}
+    global _PARSE_LLM
+    with _PARSE_LOCK:
+        cached = _PARSE_CACHE.get(question)
+        if cached is not None:
+            return dict(cached)
+        if _PARSE_LLM is None:
+            _PARSE_LLM = make_llm(temperature=0.0, thinking=False, max_tokens=160)
+        llm = _PARSE_LLM
+
+    try:
+        resp = str(llm.invoke(_PARSE_PROMPT.format(question=question)).content).strip()
+        # Extract JSON object from response (handles optional markdown fences)
+        m = re.search(r"\{.*\}", resp, re.S)
+        raw = json.loads(m.group(0)) if m else {}
+        parsed = _clean_parsed_query(raw if isinstance(raw, dict) else {}, question)
+    except Exception:
+        parsed = _fallback_parse_query(question)
+
+    with _PARSE_LOCK:
+        _PARSE_CACHE[question] = dict(parsed)
+    return parsed
+
+
+def _ws_tokens(text: str) -> list[str]:
+    return text.lower().split()
+
+
+def _lex_tokens(text: str, *, expand_synonyms: bool = False) -> list[str]:
+    """Clean financial-domain tokenizer with light normalization and optional synonym expansion."""
+    text = unicodedata.normalize("NFKC", text).lower()
+    text = re.sub(r"(?:'s|’s)\b", "", text)
+    raw_tokens = re.findall(r"[a-z0-9]+", text)
+    tokens: list[str] = []
+    for tok in raw_tokens:
+        # Split fy2025 -> fy2025 + 2025
+        m_fy = re.fullmatch(r"fy(20\d{2}[ae]?)", tok)
+        if m_fy:
+            tokens.append(tok)
+            yr_digits = m_fy.group(1)[:4]
+            tokens.append(yr_digits)
+            continue
+        if tok in _STOPWORDS:
+            continue
+        norm = _STEM_MAP.get(tok, tok)
+        tokens.append(norm)
+        if expand_synonyms and norm in _SYNONYM_EXPANSIONS:
+            for syn in _SYNONYM_EXPANSIONS[norm]:
+                if syn != norm:
+                    tokens.append(syn)
+    return tokens
+
+
+def _norm_phrase_text(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text).lower()
+    text = re.sub(r"(?:'s|’s)\b", "", text)
+    return " " + " ".join(re.findall(r"[a-z0-9]+", text)) + " "
 
 
 def build_index(chunks: list[Document]) -> Any:
@@ -557,8 +762,304 @@ def build_index(chunks: list[Document]) -> Any:
 
     Return anything retrieve() needs: a BM25 or TF-IDF index, the chunks grouped by metadata, ...
     """
-    ### YOUR CODE HERE
-    return None
+    ws_corpus = [_ws_tokens(c.page_content) for c in chunks]
+    lex_corpus = [_lex_tokens(c.page_content, expand_synonyms=False) for c in chunks]
+    norm_texts = [_norm_phrase_text(c.page_content) for c in chunks]
+    norm_captions = [_norm_phrase_text(c.metadata.get("table_caption", "")) for c in chunks]
+    norm_sections = [_norm_phrase_text(c.metadata.get("section", "")) for c in chunks]
+
+    by_company: dict[str, list[int]] = {}
+    by_company_type: dict[tuple[str, str], list[int]] = {}
+    by_company_type_year: dict[tuple[str, str, int], list[int]] = {}
+    company_doc_years: dict[tuple[str, str], set[int]] = {}
+
+    for idx, chunk in enumerate(chunks):
+        meta = chunk.metadata or {}
+        ckey = company_key(meta.get("company", ""))
+        dtype = meta.get("doc_type", "")
+        fyear = as_year(meta.get("fiscal_year"))
+        by_company.setdefault(ckey, []).append(idx)
+        by_company_type.setdefault((ckey, dtype), []).append(idx)
+        if fyear is not None:
+            by_company_type_year.setdefault((ckey, dtype, fyear), []).append(idx)
+            company_doc_years.setdefault((ckey, dtype), set()).add(fyear)
+
+    return {
+        "chunks": chunks,
+        "bm25_ws": BM25Okapi(ws_corpus) if chunks else None,
+        "bm25_lex": BM25Okapi(lex_corpus) if chunks else None,
+        "norm_texts": norm_texts,
+        "norm_captions": norm_captions,
+        "norm_sections": norm_sections,
+        "by_company": by_company,
+        "by_company_type": by_company_type,
+        "by_company_type_year": by_company_type_year,
+        "company_doc_years": {k: sorted(v) for k, v in company_doc_years.items()},
+        "known_companies": set(by_company.keys()),
+    }
+
+
+def _select_company_pool(
+    index: dict[str, Any],
+    ckey: str,
+    doc_type: str,
+    fiscal_year: int | None,
+) -> tuple[list[int], str | None]:
+    """Return (candidate_chunk_indices, failure_reason_or_None) for one company."""
+    if ckey not in index["known_companies"]:
+        return [], "unknown_company"
+
+    avail_years = index["company_doc_years"].get((ckey, doc_type), [])
+    if not avail_years:
+        return [], "missing_doc_type"
+
+    if doc_type == "annual_report":
+        if fiscal_year is None:
+            return list(index["by_company_type"].get((ckey, doc_type), [])), None
+        if fiscal_year in avail_years:
+            return list(index["by_company_type_year"].get((ckey, doc_type, fiscal_year), [])), None
+        if (fiscal_year + 1) in avail_years:
+            # Prior-year comparative figures appear in the following year's annual report (e.g., 2023 in 2024 AR).
+            return list(index["by_company_type_year"].get((ckey, doc_type, fiscal_year + 1), [])), None
+        return [], "year_not_covered"
+
+    if doc_type == "earnings_call":
+        if fiscal_year is None:
+            return list(index["by_company_type"].get((ckey, doc_type), [])), None
+        if fiscal_year in avail_years:
+            return list(index["by_company_type_year"].get((ckey, doc_type, fiscal_year), [])), None
+        if (fiscal_year - 1) in avail_years:
+            # Q4/FY(Y) earnings call provides guidance for FY(Y+1).
+            return list(index["by_company_type_year"].get((ckey, doc_type, fiscal_year - 1), [])), None
+        return [], "year_not_covered"
+
+    # research_report covers Y-1 (actual), Y (actual), Y+1 (estimate), Y+2 (estimate)
+    if fiscal_year is None:
+        return list(index["by_company_type"].get((ckey, doc_type), [])), None
+    matched_years = [y for y in avail_years if (y - 1) <= fiscal_year <= (y + 2)]
+    if matched_years:
+        pool: list[int] = []
+        for y in matched_years:
+            pool.extend(index["by_company_type_year"].get((ckey, doc_type, y), []))
+        return pool, None
+    return [], "year_not_covered"
+
+
+def _strip_companies_from_question(question: str, companies: list[str]) -> str:
+    """Remove company names from the query string so within-company scoring focuses on the metric/topic."""
+    out = question
+    for co in sorted(companies, key=len, reverse=True):
+        if co:
+            out = re.sub(re.escape(co), " ", out, flags=re.IGNORECASE)
+    return out
+
+
+def _score_candidates(
+    index: dict[str, Any],
+    cand_idxs: list[int],
+    question: str,
+    parsed: dict[str, Any],
+    *,
+    enhanced_lexical: bool,
+    within_single_company: bool,
+) -> list[tuple[float, int]]:
+    """Score candidate chunk indices and return sorted (score, idx) pairs descending."""
+    if not cand_idxs:
+        return []
+
+    if not enhanced_lexical:
+        scores = index["bm25_ws"].get_scores(_ws_tokens(question))
+        return sorted(((float(scores[i]), i) for i in cand_idxs), key=lambda x: x[0], reverse=True)
+
+    # Focus lexical query on the topic/metric when already filtered to one company.
+    topic_q = _strip_companies_from_question(question, parsed.get("companies", [])) if within_single_company else question
+    q_tokens = _lex_tokens(topic_q, expand_synonyms=True)
+    if not q_tokens:
+        q_tokens = _lex_tokens(question, expand_synonyms=True)
+    base_scores = index["bm25_lex"].get_scores(q_tokens)
+
+    # Build content bigrams/trigrams from the topic query for exact phrase matching.
+    core_tokens = [t for t in _lex_tokens(topic_q, expand_synonyms=False) if not re.fullmatch(r"20\d{2}", t)]
+    bigrams = [f" {core_tokens[i]} {core_tokens[i+1]} " for i in range(len(core_tokens) - 1)]
+    trigrams = [f" {core_tokens[i]} {core_tokens[i+1]} {core_tokens[i+2]} " for i in range(len(core_tokens) - 2)]
+
+    q_lower = question.lower()
+    doc_type = parsed.get("doc_type", "annual_report")
+    fiscal_year = parsed.get("fiscal_year")
+    is_exec_q = any(k in q_lower for k in ("chief financial officer", "chief executive officer", "cfo", "ceo", "director", "board"))
+    is_audit_q = "audit" in q_lower
+    is_hq_q = "headquarter" in q_lower
+    is_quant_q = not (is_exec_q or is_audit_q or is_hq_q) and (
+        any(k in q_lower for k in (
+            "how much", "how many", "usd", "percent", "revenue", "income", "profit",
+            "assets", "equity", "cash", "borrowing", "receivable", "inventories",
+            "employees", "which company had more", "which company held more",
+            "which company had the higher", "target price", "forecast", "repurchase",
+        ))
+    )
+
+    chunks = index["chunks"]
+    norm_texts = index["norm_texts"]
+    norm_captions = index["norm_captions"]
+    norm_sections = index["norm_sections"]
+
+    scored: list[tuple[float, int]] = []
+    for idx in cand_idxs:
+        chunk = chunks[idx]
+        meta = chunk.metadata or {}
+        score = float(base_scores[idx])
+        ntext = norm_texts[idx]
+        ncap = norm_captions[idx]
+        nsec = norm_sections[idx]
+        is_table = bool(meta.get("is_table"))
+        tclass = meta.get("table_class", "")
+
+        # Phrase match bonuses (bigrams & trigrams)
+        for bg in bigrams:
+            if bg in ntext:
+                score += 2.2
+            if bg in ncap or bg in nsec:
+                score += 1.5
+        for tg in trigrams:
+            if tg in ntext:
+                score += 3.0
+
+        # Year presence bonus (especially helpful for split balance sheets / multi-year docs)
+        if fiscal_year is not None and f" {fiscal_year} " in ntext:
+            score += 0.8
+
+        # Section & table priors tailored to financial document layout
+        if doc_type == "annual_report":
+            if is_quant_q:
+                if is_table:
+                    score = score * 1.25 + 2.0
+                if "letter to shareholders" in nsec:
+                    score *= 0.60
+                elif "risk factors" in nsec:
+                    score *= 0.50
+                if "employee" in q_lower and tclass == "employees":
+                    score += 4.0
+                if "receivable" in q_lower and tclass in ("receivables", "balance_sheet"):
+                    score += 2.5
+                if "borrowing" in q_lower and tclass in ("borrowings", "balance_sheet"):
+                    score += 2.5
+                if "segment" in q_lower and tclass == "segments":
+                    score += 4.0
+                if any(r in q_lower for r in ("asia pacific", "americas", "europe", "region")) and tclass == "regions":
+                    score += 4.0
+            elif is_exec_q:
+                if "executive officers" in nsec or tclass == "executives":
+                    score += 6.0
+                elif "corporate governance" in nsec:
+                    score += 3.0
+                elif "letter to shareholders" in nsec:
+                    score += 0.5
+            elif is_audit_q:
+                if "independent auditor" in nsec or "corporate governance" in nsec:
+                    score += 6.0
+            elif is_hq_q:
+                if "header" in nsec or "business overview" in nsec:
+                    score += 5.0
+        elif doc_type == "research_report":
+            if tclass == "rr_peers" and "peer" not in q_lower:
+                score *= 0.35
+            if any(k in q_lower for k in ("rating", "target price")) and ("results review" in nsec or "investment summary" in nsec or "valuation" in nsec):
+                score += 2.5
+            if any(k in q_lower for k in ("forecast", "estimate")) and ("estimate" in nsec or "financial summary" in nsec or tclass == "rr_summary"):
+                score += 3.0
+        elif doc_type == "earnings_call":
+            if "presentation" in nsec:
+                score += 1.5
+
+        scored.append((score, idx))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return scored
+
+
+def _retrieve_impl(
+    index: Any,
+    question: str,
+    *,
+    use_metadata_filter: bool = True,
+    split_comparisons: bool = True,
+    enhanced_lexical: bool = True,
+    enable_abstention: bool = False,
+) -> list[Document]:
+    """Configurable retrieval pipeline supporting single-component ablation."""
+    if not index or not index.get("chunks"):
+        return []
+
+    chunks: list[Document] = index["chunks"]
+    all_idxs = list(range(len(chunks)))
+
+    if not use_metadata_filter:
+        scored = _score_candidates(
+            index, all_idxs, question, {}, enhanced_lexical=enhanced_lexical, within_single_company=False
+        )
+        return [chunks[i] for _, i in scored[:MAX_RETRIEVED]]
+
+    parsed = parse_query(question)
+    companies: list[str] = parsed.get("companies") or []
+    fiscal_year: int | None = parsed.get("fiscal_year")
+    doc_type: str = parsed.get("doc_type") or "annual_report"
+
+    # Resolve candidate pools per queried company
+    company_pools: list[tuple[str, list[int], str | None]] = []
+    for co in companies:
+        ckey = company_key(co)
+        pool, reason = _select_company_pool(index, ckey, doc_type, fiscal_year)
+        company_pools.append((ckey, pool, reason))
+
+    # Abstention gate (Task 3 — disabled in V3-V5, enabled in Phase 3B / V6)
+    if enable_abstention:
+        if any(reason is not None for _, _, reason in company_pools):
+            return []
+
+    # Per-company split retrieval for multi-company comparison questions
+    valid_pools = [(ckey, pool) for ckey, pool, _ in company_pools if pool]
+    if split_comparisons and len(valid_pools) >= 2:
+        per_company_ranked = [
+            _score_candidates(
+                index, pool, question, parsed, enhanced_lexical=enhanced_lexical, within_single_company=True
+            )
+            for _, pool in valid_pools
+        ]
+        selected_idxs: list[int] = []
+        seen: set[int] = set()
+        # Round-robin pick best chunks from each company so every company is well represented in top-5.
+        max_depth = max(len(r) for r in per_company_ranked)
+        for depth in range(max_depth):
+            for ranked in per_company_ranked:
+                if depth < len(ranked):
+                    idx = ranked[depth][1]
+                    if idx not in seen:
+                        seen.add(idx)
+                        selected_idxs.append(idx)
+                        if len(selected_idxs) >= MAX_RETRIEVED:
+                            break
+            if len(selected_idxs) >= MAX_RETRIEVED:
+                break
+        return [chunks[i] for i in selected_idxs[:MAX_RETRIEVED]]
+
+    # Single-company or combined-pool retrieval
+    combined_pool: list[int] = []
+    for _, pool in valid_pools:
+        combined_pool.extend(pool)
+
+    within_single = len(valid_pools) == 1
+    if not combined_pool:
+        # Fallback when abstention is disabled: try any chunks of matched companies, else full corpus.
+        for ckey, _, _ in company_pools:
+            combined_pool.extend(index["by_company"].get(ckey, []))
+        if not combined_pool:
+            combined_pool = all_idxs
+            within_single = False
+
+    scored = _score_candidates(
+        index, combined_pool, question, parsed, enhanced_lexical=enhanced_lexical, within_single_company=within_single
+    )
+    return [chunks[i] for _, i in scored[:MAX_RETRIEVED]]
 
 
 def retrieve(index: Any, question: str) -> list[Document]:
@@ -566,8 +1067,14 @@ def retrieve(index: Any, question: str) -> list[Document]:
 
     Return [] when the corpus cannot answer the question: the generator then answers NOT_FOUND.
     """
-    ### YOUR CODE HERE
-    return []
+    return _retrieve_impl(
+        index,
+        question,
+        use_metadata_filter=True,
+        split_comparisons=True,
+        enhanced_lexical=True,
+        enable_abstention=False,
+    )
 
 
 # =============================================================================
